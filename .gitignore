@@ -1,0 +1,31 @@
+# Rust build artifacts
+/target/
+Cargo.lock
+**/*.rs.bk
+
+# IDE and Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+._.DS_Store
+.env.local
+.env.*.local
+
+# OS specific files
+Thumbs.db
+
+# Dependencies
+/target/
+*.pdb
+
+# Temporary files
+*.tmp
+*.bak
+*.orig
+
+# Test coverage
+tarpaulin-report.html
+cobertura.xml
