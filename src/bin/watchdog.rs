@@ -421,22 +421,31 @@ async fn handle_proxy(State(proxy): State<ProxyState>, req: Request<Body>) -> Re
 
     let status = upstream_resp.status();
     let resp_headers = upstream_resp.headers().clone();
-    let resp_bytes = upstream_resp.bytes().await.unwrap_or_default();
 
-    // Detect rate limit in response body
+    // 429: buffer to inspect body, then trigger account switch
     if status == StatusCode::TOO_MANY_REQUESTS {
+        let resp_bytes = upstream_resp.bytes().await.unwrap_or_default();
         let body_str = std::str::from_utf8(&resp_bytes).unwrap_or_default();
         if body_str.contains("user_global_rate_limited") || body_str.contains("session limits") {
             eprintln!("[watchdog] 429 detected in response body, triggering account switch");
             let _ = proxy.event_tx.send(RateLimitSignal).await;
         }
+        let mut builder = Response::builder().status(status);
+        for (k, v) in &resp_headers {
+            builder = builder.header(k, v);
+        }
+        return builder.body(Body::from(resp_bytes)).unwrap();
     }
 
+    // For all other responses: stream back to client without buffering
+    let stream = upstream_resp.bytes_stream();
     let mut builder = Response::builder().status(status);
     for (k, v) in &resp_headers {
         builder = builder.header(k, v);
     }
-    builder.body(Body::from(resp_bytes)).unwrap()
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap()
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
