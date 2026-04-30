@@ -1,6 +1,4 @@
-use std::fs;
 use std::io;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,31 +10,17 @@ use crossterm::terminal::{
 use crossterm::ExecutableCommand;
 use ratatui::prelude::*;
 use ratatui::widgets::*;
-use serde::{Deserialize, Serialize};
+
+use copilot_account_manager::{
+    fetch_usage, format_quota, load_store, save_store, switch_active_account, write_token,
+    Account, AccountStore, UsageResponse,
+};
 
 const GITHUB_BASE_URL: &str = "https://github.com";
-const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 const GITHUB_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 const GITHUB_APP_SCOPES: &str = "read:user";
-const API_VERSION: &str = "2025-04-01";
-const USER_AGENT: &str = "GitHubCopilotChat/0.26.7";
-const EDITOR_PLUGIN_VERSION: &str = "copilot-chat/0.26.7";
-const EDITOR_VERSION: &str = "vscode/1.99.3";
 
-#[derive(Serialize, Deserialize, Clone)]
-struct Account {
-    name: String,
-    token: String,
-    added_at: String,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct AccountStore {
-    accounts: Vec<Account>,
-    active: Option<String>,
-}
-
-#[derive(Deserialize)]
+#[derive(serde::Deserialize)]
 struct DeviceCodeResponse {
     device_code: String,
     user_code: String,
@@ -46,152 +30,9 @@ struct DeviceCodeResponse {
     interval: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Deserialize)]
 struct AccessTokenResponse {
     access_token: Option<String>,
-}
-
-#[derive(Clone, Deserialize)]
-struct QuotaDetail {
-    entitlement: u64,
-    percent_remaining: f64,
-    remaining: u64,
-    unlimited: bool,
-}
-
-#[derive(Clone, Deserialize)]
-struct QuotaSnapshots {
-    chat: QuotaDetail,
-    completions: QuotaDetail,
-    premium_interactions: QuotaDetail,
-}
-
-#[derive(Clone, Deserialize)]
-struct UsageResponse {
-    copilot_plan: String,
-    quota_reset_date: String,
-    quota_snapshots: QuotaSnapshots,
-}
-
-fn data_dir() -> PathBuf {
-    dirs::home_dir()
-        .expect("Cannot determine home directory")
-        .join(".local/share/copilot-api")
-}
-
-fn accounts_path() -> PathBuf {
-    data_dir().join("accounts.json")
-}
-
-fn token_path() -> PathBuf {
-    data_dir().join("github_token")
-}
-
-fn load_store() -> AccountStore {
-    let path = accounts_path();
-    if path.exists() {
-        let data = fs::read_to_string(&path).unwrap_or_default();
-        serde_json::from_str(&data).unwrap_or_default()
-    } else {
-        AccountStore::default()
-    }
-}
-
-fn save_store(store: &AccountStore) {
-    let path = accounts_path();
-    fs::create_dir_all(path.parent().unwrap()).ok();
-    let data = serde_json::to_string_pretty(store).expect("Failed to serialize");
-    fs::write(&path, data).expect("Failed to write accounts.json");
-}
-
-fn write_token(token: &str) {
-    let path = token_path();
-    fs::create_dir_all(path.parent().unwrap()).ok();
-    fs::write(&path, token).expect("Failed to write github_token");
-}
-
-async fn request_device_code(client: &reqwest::Client) -> Result<DeviceCodeResponse, String> {
-    let resp = client
-        .post(format!("{}/login/device/code", GITHUB_BASE_URL))
-        .header("content-type", "application/json")
-        .header("accept", "application/json")
-        .json(&serde_json::json!({
-            "client_id": GITHUB_CLIENT_ID,
-            "scope": GITHUB_APP_SCOPES,
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("GitHub returned {}", resp.status()));
-    }
-
-    resp.json().await.map_err(|e| format!("Parse failed: {}", e))
-}
-
-async fn poll_access_token(
-    client: &reqwest::Client,
-    device: &DeviceCodeResponse,
-) -> Result<String, String> {
-    let interval = Duration::from_secs(device.interval + 1);
-
-    loop {
-        tokio::time::sleep(interval).await;
-
-        let resp = client
-            .post(format!("{}/login/oauth/access_token", GITHUB_BASE_URL))
-            .header("content-type", "application/json")
-            .header("accept", "application/json")
-            .json(&serde_json::json!({
-                "client_id": GITHUB_CLIENT_ID,
-                "device_code": device.device_code,
-                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-            }))
-            .send()
-            .await
-            .map_err(|e| format!("Poll failed: {}", e))?;
-
-        if !resp.status().is_success() {
-            continue;
-        }
-
-        let body: AccessTokenResponse = resp.json().await.map_err(|e| format!("Parse: {}", e))?;
-
-        if let Some(token) = body.access_token {
-            if !token.is_empty() {
-                return Ok(token);
-            }
-        }
-    }
-}
-
-async fn fetch_usage(client: &reqwest::Client, token: &str) -> Result<UsageResponse, String> {
-    let resp = client
-        .get(format!("{}/copilot_internal/user", GITHUB_API_BASE_URL))
-        .header("accept", "application/json")
-        .header("content-type", "application/json")
-        .header("authorization", format!("token {}", token))
-        .header("editor-version", EDITOR_VERSION)
-        .header("editor-plugin-version", EDITOR_PLUGIN_VERSION)
-        .header("user-agent", USER_AGENT)
-        .header("x-github-api-version", API_VERSION)
-        .header("x-vscode-user-agent-library-version", "electron-fetch")
-        .send()
-        .await
-        .map_err(|e| format!("Usage request failed: {}", e))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        let detail = body.trim();
-        if detail.is_empty() {
-            return Err(format!("Usage request returned {}", status));
-        }
-        return Err(format!("Usage request returned {}: {}", status, detail));
-    }
-
-    resp.json().await.map_err(|e| format!("Usage parse failed: {}", e))
 }
 
 #[derive(Clone)]
@@ -252,10 +93,9 @@ impl App {
 
     fn switch_account(&mut self) {
         if let Some(acc) = self.store.accounts.get(self.selected) {
-            write_token(&acc.token);
-            self.store.active = Some(acc.name.clone());
-            save_store(&self.store);
-            self.message = Some(format!("Switched to: {}", acc.name));
+            let name = acc.name.clone();
+            switch_active_account(&mut self.store, &name);
+            self.message = Some(format!("Switched to: {}", name));
         }
     }
 
@@ -375,16 +215,60 @@ impl App {
     }
 }
 
-fn format_quota(name: &str, quota: &QuotaDetail) -> String {
-    if quota.unlimited {
-        return format!("{}: unlimited", name);
+async fn request_device_code(client: &reqwest::Client) -> Result<DeviceCodeResponse, String> {
+    let resp = client
+        .post(format!("{}/login/device/code", GITHUB_BASE_URL))
+        .header("content-type", "application/json")
+        .header("accept", "application/json")
+        .json(&serde_json::json!({
+            "client_id": GITHUB_CLIENT_ID,
+            "scope": GITHUB_APP_SCOPES,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Request failed: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub returned {}", resp.status()));
     }
 
-    let used = quota.entitlement.saturating_sub(quota.remaining);
-    format!(
-        "{}: {}/{} used ({:.1}% remaining)",
-        name, used, quota.entitlement, quota.percent_remaining
-    )
+    resp.json().await.map_err(|e| format!("Parse failed: {}", e))
+}
+
+async fn poll_access_token(
+    client: &reqwest::Client,
+    device: &DeviceCodeResponse,
+) -> Result<String, String> {
+    let interval = Duration::from_secs(device.interval + 1);
+
+    loop {
+        tokio::time::sleep(interval).await;
+
+        let resp = client
+            .post(format!("{}/login/oauth/access_token", GITHUB_BASE_URL))
+            .header("content-type", "application/json")
+            .header("accept", "application/json")
+            .json(&serde_json::json!({
+                "client_id": GITHUB_CLIENT_ID,
+                "device_code": device.device_code,
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("Poll failed: {}", e))?;
+
+        if !resp.status().is_success() {
+            continue;
+        }
+
+        let body: AccessTokenResponse = resp.json().await.map_err(|e| format!("Parse: {}", e))?;
+
+        if let Some(token) = body.access_token {
+            if !token.is_empty() {
+                return Ok(token);
+            }
+        }
+    }
 }
 
 fn render_usage_panel(frame: &mut Frame, area: Rect, app: &App) {

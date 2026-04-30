@@ -7,6 +7,10 @@ edition = "2021"
 name = "copilot-accounts"
 path = "src/main.rs"
 
+[[bin]]
+name = "copilot-bridge-watch"
+path = "src/bin/watchdog.rs"
+
 [dependencies]
 ratatui = "0.29"
 crossterm = "0.28"
@@ -14,6 +18,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
 chrono = { version = "0.4", features = ["serde"] }
-reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "io-util", "sync"] }
 open = "5"
+axum = "0.7"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http-body-util = "0.1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
