@@ -61,6 +61,8 @@ struct WatchdogState {
     bridge_ready_tx: watch::Sender<bool>,
     /// Kept here so restart_bridge can hand the same sender to a new monitor.
     event_tx: mpsc::Sender<RateLimitSignal>,
+    /// Current bridge child process, used to kill it before restarting.
+    bridge_child: Option<Child>,
 }
 
 type SharedState = Arc<Mutex<WatchdogState>>;
@@ -88,22 +90,52 @@ async fn spawn_bridge(bridge_port: u16, host: &str, extra_args: &[String]) -> Ch
 }
 
 // ─── Bridge monitor ───────────────────────────────────────────────────────────
-// stdout/stderr are inherited by the terminal directly.
-// This task just waits for the process to exit and signals bridge_ready=false.
+// Waits for the bridge to start, checks it is still alive, then polls until
+// it exits and signals bridge_ready=false.
 
 async fn monitor_bridge_output(
-    mut child: Child,
+    state: SharedState,
     bridge_ready_tx: watch::Sender<bool>,
     _event_tx: mpsc::Sender<RateLimitSignal>,
 ) {
-    // Give bridge a few seconds to start up, then signal ready
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    let _ = bridge_ready_tx.send(true);
+    // Give bridge time to start up (npx download + init can take 10-15s)
+    tokio::time::sleep(Duration::from_secs(15)).await;
 
-    // Wait for process to exit
-    let _ = child.wait().await;
-    eprintln!("[watchdog] Bridge process exited");
-    let _ = bridge_ready_tx.send(false);
+    // Only signal ready if the child is still alive
+    {
+        let mut s = state.lock().await;
+        if let Some(ref mut child) = s.bridge_child {
+            match child.try_wait() {
+                Ok(None) => {
+                    let _ = bridge_ready_tx.send(true); // still running
+                }
+                _ => {
+                    eprintln!("[watchdog] Bridge failed to start (already exited)");
+                    let _ = bridge_ready_tx.send(false);
+                    return;
+                }
+            }
+        } else {
+            // child was taken away (switching accounts), stop this monitor
+            return;
+        }
+    }
+
+    // Poll until the process exits or the child is taken away for a restart
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut s = state.lock().await;
+        if let Some(ref mut child) = s.bridge_child {
+            if let Ok(Some(_)) = child.try_wait() {
+                eprintln!("[watchdog] Bridge process exited");
+                let _ = bridge_ready_tx.send(false);
+                return;
+            }
+        } else {
+            // child was taken away by handle_rate_limit; let the new monitor take over
+            return;
+        }
+    }
 }
 
 // ─── Controller ───────────────────────────────────────────────────────────────
@@ -160,11 +192,19 @@ async fn handle_rate_limit(state: SharedState) {
             }
             state.lock().await.current_account = Some(account_name);
 
-            // Restart bridge and attach a new monitor that reuses the SAME event_tx
+            // Kill old bridge before starting a new one (prevents EADDRINUSE)
+            let old_child = state.lock().await.bridge_child.take();
+            if let Some(mut child) = old_child {
+                let _ = child.kill().await;
+                let _ = child.wait().await; // reap to avoid zombie
+            }
+
             let child = spawn_bridge(bridge_port, &host, &extra_args).await;
             eprintln!("[watchdog] Bridge restarted on port {}", bridge_port);
-            // monitor_bridge_output is pure I/O — safe to spawn
-            tokio::spawn(monitor_bridge_output(child, bridge_ready_tx, event_tx));
+            state.lock().await.bridge_child = Some(child);
+
+            // Spawn a new monitor that watches via shared state
+            tokio::spawn(monitor_bridge_output(Arc::clone(&state), bridge_ready_tx, event_tx));
         }
         None => {
             eprintln!("[watchdog] All accounts rate limited — returning friendly 429 to clients");
@@ -428,7 +468,8 @@ async fn handle_proxy(State(proxy): State<ProxyState>, req: Request<Body>) -> Re
         let body_str = std::str::from_utf8(&resp_bytes).unwrap_or_default();
         if body_str.contains("user_global_rate_limited") || body_str.contains("session limits") {
             eprintln!("[watchdog] 429 detected in response body, triggering account switch");
-            let _ = proxy.event_tx.send(RateLimitSignal).await;
+            // Use try_send: if the channel is already full a switch is in progress — discard duplicate
+            let _ = proxy.event_tx.try_send(RateLimitSignal);
         }
         let mut builder = Response::builder().status(status);
         for (k, v) in &resp_headers {
@@ -473,9 +514,8 @@ async fn main() {
     }
 
     let (bridge_ready_tx, bridge_ready_rx) = watch::channel(false);
-    // Create event channel here; store the sender in WatchdogState so
-    // handle_rate_limit can hand it to new monitors without spawning new controllers.
-    let (event_tx, event_rx) = mpsc::channel::<RateLimitSignal>(8);
+    // capacity=1: if a switch is already queued, extra 429 signals are dropped
+    let (event_tx, event_rx) = mpsc::channel::<RateLimitSignal>(1);
 
     let watchdog_state = Arc::new(Mutex::new(WatchdogState {
         rate_limits: HashMap::new(),
@@ -485,6 +525,7 @@ async fn main() {
         extra_args: extra_args.clone(),
         bridge_ready_tx: bridge_ready_tx.clone(),
         event_tx: event_tx.clone(),
+        bridge_child: None,
     }));
 
     // Pick best account at startup
@@ -527,15 +568,16 @@ async fn main() {
         eprintln!("[watchdog] Warning: no account found under threshold, starting anyway.");
     }
 
-    // Spawn bridge
+    // Spawn bridge and store the child handle in state
     let child = spawn_bridge(bridge_port, &host, &extra_args).await;
+    watchdog_state.lock().await.bridge_child = Some(child);
 
     // Start single controller (runs for the lifetime of the process)
     let state_for_ctrl = Arc::clone(&watchdog_state);
     tokio::spawn(run_controller(state_for_ctrl, event_rx));
 
-    // Start bridge monitor
-    tokio::spawn(monitor_bridge_output(child, bridge_ready_tx, event_tx.clone()));
+    // Start bridge monitor (watches via shared state, no child arg needed)
+    tokio::spawn(monitor_bridge_output(Arc::clone(&watchdog_state), bridge_ready_tx, event_tx.clone()));
 
     // Build proxy
     let proxy_client = reqwest::Client::builder()
